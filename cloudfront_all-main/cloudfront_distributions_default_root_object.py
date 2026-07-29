@@ -68,14 +68,29 @@ def classify_error(e: ClientError) -> str:
     return reasons.get(code, f"Skipped due to error [{code}]")
 
 
-def evaluate_root_object(dist: dict):
+def evaluate_root_object(client, dist_id: str):
     """
-    Returns (status, evidence) based on the DefaultRootObject field on the
-    distribution summary.
+    Returns (status, evidence) based on the DefaultRootObject field.
+
+    NOTE: DefaultRootObject is NOT present on the DistributionSummary
+    objects returned by list_distributions - that call only returns a
+    summary shape. The field only exists on the full distribution config,
+    so it must be fetched separately via get_distribution_config. Reading
+    it off the list_distributions item (as the original version of this
+    script did) always returns an empty string, which is why every
+    distribution was being reported NON_COMPLIANT regardless of its real
+    configuration.
+
     Compliant     -> DefaultRootObject is set
     Non-compliant -> DefaultRootObject is empty/missing
+    Skipped       -> the config could not be retrieved
     """
-    root_object = dist.get("DefaultRootObject", "")
+    try:
+        config = client.get_distribution_config(Id=dist_id)["DistributionConfig"]
+    except ClientError as e:
+        return "SKIPPED", classify_error(e)
+
+    root_object = config.get("DefaultRootObject", "")
 
     if root_object:
         return "COMPLIANT", f"Default root object configured: {root_object}"
@@ -121,7 +136,7 @@ def check_control(session):
         dist_id = dist.get("Id", "N/A")
         dist_arn = dist.get("ARN", "N/A")
 
-        status, evidence = evaluate_root_object(dist)
+        status, evidence = evaluate_root_object(client, dist_id)
 
         if status == "COMPLIANT":
             compliant += 1
@@ -129,6 +144,7 @@ def check_control(session):
             non_compliant += 1
         else:
             skipped += 1
+            total_checked -= 1
 
         results.append({
             "Region": "global",
