@@ -14,10 +14,21 @@ import boto3
 import argparse
 import csv
 from tqdm import tqdm
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 CONTROL_NAME = "CloudFront Distribution Uses an AWS WAF Web ACL"
 GLOBAL_REGION = "us-east-1"  # CloudFront API is only available here
+
+# Adaptive retry mode automatically backs off and retries on throttling
+# (429 / Throttling / TooManyRequestsException style errors) instead of
+# failing the whole run on the first rate-limit hit.
+BOTO_CONFIG = Config(
+    retries={
+        "max_attempts": 10,
+        "mode": "adaptive"
+    }
+)
 
 # ==================================================
 # AUTH
@@ -25,7 +36,7 @@ GLOBAL_REGION = "us-east-1"  # CloudFront API is only available here
 def get_session(role_arn=None):
     if role_arn:
         base = boto3.Session()
-        sts = base.client("sts")
+        sts = base.client("sts", config=BOTO_CONFIG)
         assumed = sts.assume_role(
             RoleArn=role_arn,
             RoleSessionName="control-audit"
@@ -40,7 +51,7 @@ def get_session(role_arn=None):
 
 
 def get_account_id(session):
-    return session.client("sts").get_caller_identity()["Account"]
+    return session.client("sts", config=BOTO_CONFIG).get_caller_identity()["Account"]
 
 
 # ==================================================
@@ -55,7 +66,7 @@ def get_regions(session):
 # ==================================================
 # HELPERS
 # ==================================================
-def classify_error(e: ClientError) -> str:
+def classify_error(e):
     """Map a ClientError to a short, human-readable skip reason."""
     code = e.response.get("Error", {}).get("Code", "Unknown")
     reasons = {
@@ -64,19 +75,22 @@ def classify_error(e: ClientError) -> str:
         "UnrecognizedClientException": "Auth/token issue - unable to authenticate",
         "ExpiredToken": "Session token expired",
         "Throttling": "Throttled by AWS API - skipped",
+        "ThrottlingException": "Throttled by AWS API - skipped",
+        "TooManyRequestsException": "Throttled by AWS API (429) - skipped",
+        "RequestLimitExceeded": "Throttled by AWS API - skipped",
         "InvalidClientTokenId": "Invalid credentials",
     }
-    return reasons.get(code, f"Skipped due to error [{code}]")
+    return reasons.get(code, "Skipped due to error [" + code + "]")
 
 
-def evaluate_waf_web_acl(dist: dict):
+def evaluate_waf_web_acl(dist):
     """
     Returns (status, evidence) based on the WebACLId field.
     """
     web_acl_id = dist.get("WebACLId", "")
 
     if web_acl_id:
-        return "COMPLIANT", f"WAF Web ACL attached: {web_acl_id}"
+        return "COMPLIANT", "WAF Web ACL attached: " + web_acl_id
 
     return "NON_COMPLIANT", "No WAF Web ACL attached to this distribution"
 
@@ -93,7 +107,7 @@ def check_control(session):
     non_compliant = 0
     skipped = 0
 
-    client = session.client("cloudfront", region_name=GLOBAL_REGION)
+    client = session.client("cloudfront", region_name=GLOBAL_REGION, config=BOTO_CONFIG)
 
     try:
         paginator = client.get_paginator("list_distributions")
@@ -112,7 +126,7 @@ def check_control(session):
         })
         return results, total_checked, compliant, non_compliant, skipped, account_id
 
-    print(f"\nDistributions to Scan: {len(distributions)}\n")
+    print("\nDistributions to Scan: " + str(len(distributions)) + "\n")
 
     for dist in tqdm(distributions, desc="Scanning CloudFront Distributions"):
         total_checked += 1
@@ -141,7 +155,7 @@ def check_control(session):
 # CSV
 # ==================================================
 def write_csv(results, account_id):
-    filename = f"cloudfront_waf_web_acl_{account_id}.csv"
+    filename = "cloudfront_waf_web_acl_" + account_id + ".csv"
     fieldnames = ["Account", "Region", "DistributionId", "DistributionArn", "Status", "Evidence"]
 
     with open(filename, "w", newline="") as f:
@@ -176,16 +190,16 @@ def main():
     csv_file = write_csv(results, account_id)
 
     print("\n" + "=" * 60)
-    print(f"CONTROL: {CONTROL_NAME}")
-    print(f"ACCOUNT: {account_id}")
+    print("CONTROL: " + CONTROL_NAME)
+    print("ACCOUNT: " + account_id)
     print("=" * 60)
-    print(f"Total Checked   : {total_checked}")
-    print(f"Compliant       : {compliant}")
-    print(f"Non-Compliant   : {non_compliant}")
-    print(f"Skipped         : {skipped}")
-    print(f"Overall Status  : {overall_status}")
+    print("Total Checked   : " + str(total_checked))
+    print("Compliant       : " + str(compliant))
+    print("Non-Compliant   : " + str(non_compliant))
+    print("Skipped         : " + str(skipped))
+    print("Overall Status  : " + overall_status)
     print("=" * 60)
-    print(f"CSV report generated: {csv_file}\n")
+    print("CSV report generated: " + csv_file + "\n")
 
 
 if __name__ == "__main__":
