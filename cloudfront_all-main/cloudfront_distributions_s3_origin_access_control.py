@@ -7,9 +7,12 @@ CloudFront is a global service (single API endpoint - us-east-1).
 Origins.Items[] is included directly in the list_distributions summary.
 
 Only origins with an S3OriginConfig block are relevant here (S3 REST
-origins). Each S3OriginConfig has:
-  - OriginAccessControlId -> non-empty when OAC (modern) is attached
-  - OriginAccessIdentity  -> legacy OAI mechanism
+origins). Note the field layout:
+  - OriginAccessControlId -> lives on the ORIGIN itself (sibling of
+    S3OriginConfig/CustomOriginConfig), not nested inside S3OriginConfig.
+    Non-empty means OAC (modern) is attached.
+  - OriginAccessIdentity  -> lives INSIDE S3OriginConfig. This is the
+    legacy OAI mechanism.
 
 This control specifically requires OAC. An origin using only the legacy
 OriginAccessIdentity (OAI) and no OriginAccessControlId is still
@@ -74,7 +77,7 @@ def get_regions(session):
 # ==================================================
 # HELPERS
 # ==================================================
-def classify_error(e: ClientError) -> str:
+def classify_error(e):
     """Map a ClientError to a short, human-readable skip reason."""
     code = e.response.get("Error", {}).get("Code", "Unknown")
     reasons = {
@@ -88,7 +91,7 @@ def classify_error(e: ClientError) -> str:
     return reasons.get(code, f"Skipped due to error [{code}]")
 
 
-def evaluate_oac_for_s3_origins(dist: dict):
+def evaluate_oac_for_s3_origins(dist):
     """
     Returns (status, evidence). Only S3OriginConfig origins are
     evaluated; CustomOriginConfig origins (including S3 website-hosting
@@ -111,7 +114,11 @@ def evaluate_oac_for_s3_origins(dist: dict):
     for origin in s3_origins:
         origin_id = origin.get("Id", "unknown-origin")
         s3_config = origin.get("S3OriginConfig", {})
-        oac_id = s3_config.get("OriginAccessControlId", "")
+
+        # OriginAccessControlId lives on the origin itself, not inside
+        # S3OriginConfig. OriginAccessIdentity (legacy OAI) IS inside
+        # S3OriginConfig - that part was correct.
+        oac_id = origin.get("OriginAccessControlId", "")
         oai = s3_config.get("OriginAccessIdentity", "")
 
         if oac_id:
@@ -180,6 +187,7 @@ def check_control(session):
             non_compliant += 1
         else:
             skipped += 1
+            total_checked -= 1
 
         results.append({
             "Region": "global",
