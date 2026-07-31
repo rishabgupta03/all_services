@@ -6,10 +6,17 @@ Title    : Security group has no 0.0.0.0/0 or ::/0 ingress to any port, or is at
 Standalone compliance check script. Scans all enabled AWS regions
 (unless the resource is global) and reports COMPLIANT / NON_COMPLIANT /
 SKIPPED per resource, then writes a CSV and prints a standard summary.
+
+NOTE ON FIX: the control is "no ingress from the internet to ANY port" -
+meaning a security group is NON_COMPLIANT the moment even ONE port is
+opened to 0.0.0.0/0 or ::/0 (e.g. SSH on 22, RDP on 3389), not only when
+literally every port (protocol -1, or an explicit 0-65535 range) is open.
+A previous version of this script only flagged fully-open rules, which
+incorrectly reported single-port public exposures (the most common real
+finding) as COMPLIANT.
 """
 
 import argparse
-import base64
 import csv
 import sys
 
@@ -86,10 +93,6 @@ def classify_error(e, context=""):
 # HELPERS
 # ==================================================
 
-FLAGGED_PORTS = None          # empty list/None => "any port" (full open) check
-PORT_LABEL = "all ports"
-
-
 def rule_open_to_internet(perm):
     """Return the offending CIDR ('0.0.0.0/0' or '::/0') if the rule is open to the internet, else None."""
     for r in perm.get("IpRanges", []):
@@ -101,49 +104,39 @@ def rule_open_to_internet(perm):
     return None
 
 
-def rule_covers_all_ports(perm):
+def describe_port_range(perm):
+    """Human-readable description of the port/protocol a rule covers."""
     protocol = perm.get("IpProtocol")
-    if protocol == "-1":
-        return True
     from_port = perm.get("FromPort")
     to_port = perm.get("ToPort")
-    return from_port == 0 and to_port == 65535
 
-
-def rule_covers_target_ports(perm, target_ports):
-    """True if this rule's protocol/port range includes any of the target ports."""
-    protocol = perm.get("IpProtocol")
-    if protocol not in ("tcp", "-1"):
-        return False
     if protocol == "-1":
-        return True
-    from_port = perm.get("FromPort")
-    to_port = perm.get("ToPort")
+        return "all ports (all traffic)"
     if from_port is None or to_port is None:
-        return True
-    return any(from_port <= p <= to_port for p in target_ports)
+        return f"protocol {protocol}"
+    if from_port == 0 and to_port == 65535:
+        return f"all ports ({protocol})"
+    if from_port == to_port:
+        return f"port {from_port}/{protocol}"
+    return f"ports {from_port}-{to_port}/{protocol}"
 
 
 def evaluate_security_group(sg):
     """
-    Returns (is_non_compliant: bool, evidence: str) for one security group,
-    based on FLAGGED_PORTS (None => flag rules that open ALL ports/protocols).
+    Returns (is_non_compliant: bool, evidence: str) for one security group.
+
+    NON_COMPLIANT the moment ANY ingress rule opens ANY port/protocol to
+    0.0.0.0/0 or ::/0 - a single exposed port (e.g. SSH/22, RDP/3389) is
+    just as much a violation of "no ingress to any port" as a fully-open
+    rule is.
     """
     for perm in sg.get("IpPermissions", []):
         cidr = rule_open_to_internet(perm)
-        if not cidr:
-            continue
-        if FLAGGED_PORTS is None:
-            if rule_covers_all_ports(perm):
-                return True, f"Ingress rule allows ALL ports/protocols from {cidr}"
-        else:
-            if rule_covers_target_ports(perm, FLAGGED_PORTS):
-                proto = perm.get("IpProtocol")
-                fp, tp = perm.get("FromPort"), perm.get("ToPort")
-                return True, (
-                    f"Ingress rule ({proto} {fp}-{tp}) allows {PORT_LABEL} from {cidr}"
-                )
-    return False, f"No ingress rule exposes {PORT_LABEL} to 0.0.0.0/0 or ::/0"
+        if cidr:
+            port_desc = describe_port_range(perm)
+            return True, f"Ingress rule allows {port_desc} from {cidr}"
+
+    return False, "No ingress rule exposes any port to 0.0.0.0/0 or ::/0"
 
 
 # ==================================================
